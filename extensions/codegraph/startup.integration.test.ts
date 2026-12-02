@@ -40,6 +40,37 @@ function captureCodeGraphTool(): { execute: Function } {
 }
 
 describe('CodeGraph canonical package startup', () => {
+  test('indexes and explores a call chain with the packaged CodeGraph', async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'pi-codegraph-flow-'));
+    try {
+      writeFileSync(
+        path.join(root, 'report.ts'),
+        'export function reportTitle() { return "status"; }\n' +
+          'export function renderReport() { return reportTitle(); }\n'
+      );
+      const tool = captureCodeGraphTool();
+      const run = (args: Record<string, unknown>) =>
+        tool.execute('tool-call', args, undefined, () => {}, { cwd: root });
+
+      const initialized = await run({ action: 'init' });
+      expect(initialized.isError).not.toBe(true);
+
+      const context = await run({ action: 'context', query: 'renderReport' });
+      expect(context.isError).not.toBe(true);
+      expect(context.content[0]?.text).toContain('report.ts');
+
+      const trace = await run({
+        action: 'trace',
+        from: 'renderReport',
+        to: 'reportTitle',
+      });
+      expect(trace.isError).not.toBe(true);
+      expect(trace.content[0]?.text).toContain('return reportTitle()');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test('keeps the project package filter and its project source metadata', async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), 'pi-codegraph-startup-'));
     const agentDir = path.join(root, 'agent');

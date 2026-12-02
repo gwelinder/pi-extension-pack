@@ -12,7 +12,7 @@ It registers a `codegraph` tool for indexed code exploration:
 - `affected` — likely affected tests from changed files
 - `node` — exact symbol details and optional source
 - `explore` — source for several related symbols/files grouped by file
-- `trace` — call path between two symbols through the MCP server
+- `trace` — look up the flow between two named symbols with CodeGraph Explore
 - `status`, `sync`, `init`, `index` — index maintenance
 
 The extension resolves the CLI in this order:
@@ -41,7 +41,7 @@ diagnostic rather than a supported installation strategy.
 For a new repo, ask Pi to initialize CodeGraph or run:
 
 ```bash
-codegraph init -i
+codegraph init
 ```
 
 Large outputs are truncated in chat and archived under `~/.pi/agent/artifacts/codegraph/`.

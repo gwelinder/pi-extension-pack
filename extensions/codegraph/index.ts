@@ -53,7 +53,6 @@ type CodeGraphParams = {
   kind?: string;
   depth?: number;
   maxNodes?: number;
-  maxCode?: number;
   maxFiles?: number;
   maxDepth?: number;
   filter?: string;
@@ -63,7 +62,6 @@ type CodeGraphParams = {
   sync?: boolean;
   maxOutputChars?: number;
   force?: boolean;
-  index?: boolean;
   quiet?: boolean;
 };
 
@@ -144,7 +142,6 @@ const ARG_BUILDERS: Record<CodeGraphAction, ArgsBuilder> = {
       projectPath,
     ];
     args.push('--max-nodes', String(clampInt(params.maxNodes, 20, 1, 100)));
-    args.push('--max-code', String(clampInt(params.maxCode, 8, 0, 50)));
     args.push('--format', params.format === 'json' ? 'json' : 'markdown');
     if (params.includeCode === false) args.push('--no-code');
     return args;
@@ -205,11 +202,8 @@ const ARG_BUILDERS: Record<CodeGraphAction, ArgsBuilder> = {
   sync(params) {
     return params.quiet ? ['sync', '--quiet'] : ['sync'];
   },
-  init(params, projectPath) {
-    const args = ['init'];
-    if (params.index !== false) args.push('--index');
-    args.push(projectPath);
-    return args;
+  init() {
+    return ['init'];
   },
   index(params, projectPath) {
     const args = ['index'];
@@ -245,8 +239,7 @@ function buildArgs(params: CodeGraphParams, projectPath: string): string[] {
 
 function mcpToolName(action: CodeGraphAction): string | undefined {
   if (action === 'node') return 'codegraph_node';
-  if (action === 'explore') return 'codegraph_explore';
-  if (action === 'trace') return 'codegraph_trace';
+  if (action === 'explore' || action === 'trace') return 'codegraph_explore';
   return;
 }
 
@@ -264,8 +257,7 @@ function buildMcpInput(params: CodeGraphParams): Record<string, unknown> {
       };
     case 'trace':
       return {
-        from: requireString(params.from, 'from'),
-        to: requireString(params.to, 'to'),
+        query: `How does \`${requireString(params.from, 'from')}\` reach \`${requireString(params.to, 'to')}\`?`,
       };
     default:
       return {};
@@ -416,7 +408,13 @@ function runCodeGraphMcpTool(
       {
         cwd: projectPath,
         stdio: ['pipe', 'pipe', 'pipe'],
-        env: { ...process.env, NO_COLOR: '1', FORCE_COLOR: '0', TERM: 'dumb' },
+        env: {
+          ...process.env,
+          CODEGRAPH_MCP_TOOLS: 'node,explore',
+          NO_COLOR: '1',
+          FORCE_COLOR: '0',
+          TERM: 'dumb',
+        },
       }
     );
 
@@ -554,7 +552,7 @@ const codegraphTool = defineTool({
     'If context is too broad or thin, refine with action=explore for several related symbols/files, action=node for one exact symbol with optional source, or action=trace for a from→to flow. Do not fall back to broad grep just because the first context query was imperfect.',
     'Before changing shared symbols, routes, workflows, tools, auth, database code, or agent pipeline code, use callers/callees/impact/affected to map blast radius and likely tests.',
     'The tool auto-runs incremental codegraph sync before query actions. If codegraph reports pending/stale files or you just edited a file, read those exact source files directly before relying on exact content.',
-    'If no index exists and the user wants CodeGraph enabled, use action=init with index=true or run `codegraph init -i` in the project root.',
+    'If no index exists and the user wants CodeGraph enabled, use action=init or run `codegraph init` in the project root.',
     'Use native read/rg/jq/Python/log tools instead for literal text, generated artifacts, production data shape, runtime logs, prose, PDFs, screenshots, and paths outside indexed source code.',
   ],
   parameters: Type.Object({
@@ -604,9 +602,6 @@ const codegraphTool = defineTool({
     maxNodes: Type.Optional(
       Type.Number({ description: 'Max nodes for context (default 20).' })
     ),
-    maxCode: Type.Optional(
-      Type.Number({ description: 'Max code blocks for context (default 8).' })
-    ),
     maxFiles: Type.Optional(
       Type.Number({
         description:
@@ -631,7 +626,7 @@ const codegraphTool = defineTool({
     ),
     includeCode: Type.Optional(
       Type.Boolean({
-        description: 'For context: include code snippets (default true).',
+        description: 'Include source in context (default true) or node (default false).',
       })
     ),
     sync: Type.Optional(
@@ -646,13 +641,7 @@ const codegraphTool = defineTool({
       })
     ),
     force: Type.Optional(
-      Type.Boolean({ description: 'For index: force a full re-index.' })
-    ),
-    index: Type.Optional(
-      Type.Boolean({
-        description:
-          'For init: run initial indexing after initialization (default true).',
-      })
+      Type.Boolean({ description: 'For index: allow indexing a home directory or filesystem root.' })
     ),
     quiet: Type.Optional(
       Type.Boolean({
@@ -695,7 +684,7 @@ const codegraphTool = defineTool({
         content: [
           {
             type: 'text',
-            text: `No CodeGraph index found in ${projectPath}. Executable: ${executable.path} (${executable.source}). Run codegraph action=init with index=true, or run: codegraph init -i`,
+            text: `No CodeGraph index found in ${projectPath}. Executable: ${executable.path} (${executable.source}). Run codegraph action=init, or run: codegraph init`,
           },
         ],
         details: executableDetails,
