@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, mock, test } from "bun:test";
 import * as codingAgent from "@earendil-works/pi-coding-agent";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -23,7 +23,7 @@ function runToolCall(command: string, activeTools: string[] = ["bash"]) {
   return runToolCallWithEvent(command, activeTools).result;
 }
 
-function runToolCallWithEvent(command: string, activeTools: string[] = ["bash"]) {
+function runToolCallWithEvent(command: string, activeTools: string[] = ["bash"], cwd: string = process.cwd()) {
   let toolCallHandler: ((event: any, ctx: any) => unknown) | undefined;
   bashFixer({
     getActiveTools() {
@@ -35,7 +35,7 @@ function runToolCallWithEvent(command: string, activeTools: string[] = ["bash"])
   } as never);
 
   const event = { toolName: "bash", input: { command } };
-  return { result: toolCallHandler!(event, { cwd: process.cwd() }), event };
+  return { result: toolCallHandler!(event, { cwd }), event };
 }
 
 afterAll(() => rmSync(agentDir, { recursive: true, force: true }));
@@ -298,5 +298,126 @@ test("reports only statically proven read-only git and tmux prefixes", () => {
     expect(result).toMatchObject({ block: true });
     expect((result as { reason: string }).reason).not.toContain("Run the safe inspection separately");
     expect((result as { reason: string }).reason).toContain("No part of this compound command was executed");
+  }
+});
+
+test("allows scoped npm maintenance only in an npm-native repository", () => {
+  const npmRepo = mkdtempSync(join(tmpdir(), "pi-bash-fixer-npm-"));
+  writeFileSync(join(npmRepo, "package.json"), JSON.stringify({ name: "repo", version: "1.0.0" }));
+  writeFileSync(join(npmRepo, "package-lock.json"), "{}");
+  const pnpmRepo = mkdtempSync(join(tmpdir(), "pi-bash-fixer-pnpm-"));
+  writeFileSync(join(pnpmRepo, "package.json"), JSON.stringify({ name: "repo", version: "1.0.0" }));
+  writeFileSync(join(pnpmRepo, "pnpm-lock.yaml"), "");
+  try {
+    for (const command of [
+      "npm install --package-lock-only --ignore-scripts",
+      "npm ci --ignore-scripts",
+    ]) {
+      expect(runToolCallWithEvent(command, ["bash"], npmRepo).result).toBeUndefined();
+    }
+
+    // Scope stays narrow: publish, global installs, other mutations, compound shell.
+    for (const command of [
+      "npm publish",
+      "npm install -g typescript",
+      "npm install",
+      "npm install --package-lock-only && npm publish",
+      "npm update",
+      "npm audit fix",
+      "npx cowsay hi",
+    ]) {
+      expect(runToolCallWithEvent(command, ["bash"], npmRepo).result).toMatchObject({ block: true });
+    }
+
+    // A pnpm repository does not get the npm allowance.
+    for (const command of [
+      "npm install --package-lock-only --ignore-scripts",
+      "npm ci",
+    ]) {
+      expect(runToolCallWithEvent(command, ["bash"], pnpmRepo).result).toMatchObject({ block: true });
+    }
+
+    // The allowance follows an explicit cd target, so a session cwd without
+    // package-manager evidence can still act on the intended npm checkout.
+    const emptyDir = mkdtempSync(join(tmpdir(), "pi-bash-fixer-empty-"));
+    try {
+      expect(runToolCallWithEvent(`cd ${npmRepo} && npm ci --ignore-scripts`, ["bash"], emptyDir).result).toBeUndefined();
+      expect(runToolCallWithEvent(`cd ${npmRepo} && npm install --package-lock-only --ignore-scripts`, ["bash"], emptyDir).result).toBeUndefined();
+      for (const command of [
+        `cd ${pnpmRepo} && npm ci --ignore-scripts`,
+        `cd ${npmRepo} && npm publish`,
+        `cd ${npmRepo} && npm ci --ignore-scripts && rm -rf node_modules`,
+      ]) {
+        expect(runToolCallWithEvent(command, ["bash"], emptyDir).result).toMatchObject({ block: true });
+      }
+    } finally {
+      rmSync(emptyDir, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(npmRepo, { recursive: true, force: true });
+    rmSync(pnpmRepo, { recursive: true, force: true });
+  }
+});
+
+test("keeps npm maintenance inside one unambiguous repository", () => {
+  const npmRepo = mkdtempSync(join(tmpdir(), "pi-bash-fixer-npm-"));
+  writeFileSync(join(npmRepo, "package.json"), JSON.stringify({ name: "repo", version: "1.0.0" }));
+  writeFileSync(join(npmRepo, "package-lock.json"), "{}");
+  const quotedRepo = mkdtempSync(join(tmpdir(), "pi-bash-fixer-quoted-"));
+  writeFileSync(join(quotedRepo, "package.json"), JSON.stringify({ name: "quoted", version: "1.0.0" }));
+  writeFileSync(join(quotedRepo, "package-lock.json"), "{}");
+  const conflictingRepo = mkdtempSync(join(tmpdir(), "pi-bash-fixer-conflict-"));
+  writeFileSync(join(conflictingRepo, "package.json"), JSON.stringify({ name: "conflict", version: "1.0.0" }));
+  writeFileSync(join(conflictingRepo, "package-lock.json"), "{}");
+  writeFileSync(join(conflictingRepo, "pnpm-lock.yaml"), "");
+  const bunRepo = mkdtempSync(join(tmpdir(), "pi-bash-fixer-bun-"));
+  writeFileSync(join(bunRepo, "package.json"), JSON.stringify({ name: "bun-repo", version: "1.0.0" }));
+  writeFileSync(join(bunRepo, "bun.lock"), "");
+  const sessionDir = mkdtempSync(join(tmpdir(), "pi-bash-fixer-session-"));
+  try {
+    // A quoted absolute cd target is parsed and resolved, not string-matched.
+    expect(runToolCallWithEvent(`cd '${quotedRepo}' && npm install --package-lock-only --ignore-scripts`, ["bash"], sessionDir).result).toBeUndefined();
+    expect(runToolCallWithEvent(`cd ${npmRepo} && npm ci --ignore-scripts`, ["bash"], sessionDir).result).toBeUndefined();
+
+    // Options that redirect npm's scope, or unsupported command shapes, stay denied.
+    for (const command of [
+      `cd ${npmRepo} && npm install --package-lock-only --prefix /tmp`,
+      `cd ${npmRepo} && npm install --package-lock-only --workspace other`,
+      `cd ${npmRepo} && npm ci --registry https://evil.example`,
+      `cd ${npmRepo} && npm install --package-lock-only --ignore-scripts > out.log`,
+      `cd ${npmRepo} && cd ${quotedRepo} && npm ci`,
+    ]) {
+      expect(runToolCallWithEvent(command, ["bash"], sessionDir).result).toMatchObject({ block: true });
+    }
+
+    // Conflicting or non-npm evidence never selects npm silently.
+    expect(runToolCallWithEvent(`cd ${conflictingRepo} && npm ci`, ["bash"], sessionDir).result).toMatchObject({ block: true });
+    expect(runToolCallWithEvent(`cd ${bunRepo} && npm ci`, ["bash"], sessionDir).result).toMatchObject({ block: true });
+    expect(runToolCallWithEvent(`cd ${npmRepo} && npm publish`, ["bash"], sessionDir).result).toMatchObject({ block: true });
+  } finally {
+    for (const dir of [npmRepo, quotedRepo, conflictingRepo, bunRepo, sessionDir]) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("npm maintenance never runs lifecycle scripts", () => {
+  const npmRepo = mkdtempSync(join(tmpdir(), "pi-bash-fixer-npm-"));
+  writeFileSync(join(npmRepo, "package.json"), JSON.stringify({ name: "repo", version: "1.0.0" }));
+  writeFileSync(join(npmRepo, "package-lock.json"), "{}");
+  try {
+    for (const command of [
+      `cd ${npmRepo} && npm ci`,
+      `cd ${npmRepo} && npm install --package-lock-only`,
+      `cd ${npmRepo} && npm install --package-lock-only --ignore-scripts=false`,
+    ]) {
+      expect(runToolCallWithEvent(command, ["bash"], process.cwd()).result).toMatchObject({ block: true });
+    }
+    for (const command of [
+      `cd ${npmRepo} && npm ci --ignore-scripts`,
+      `cd ${npmRepo} && npm install --package-lock-only --ignore-scripts`,
+    ]) {
+      expect(runToolCallWithEvent(command, ["bash"], process.cwd()).result).toBeUndefined();
+    }
+  } finally {
+    rmSync(npmRepo, { recursive: true, force: true });
   }
 });
