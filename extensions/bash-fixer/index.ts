@@ -816,6 +816,20 @@ function packageManagerHint(cwd: string): PackageManagerHint {
   return { manager: "unknown", reason: `package.json root=${root}` };
 }
 
+// Package-manager evidence for npm maintenance: only an unambiguous npm
+// repository (npm evidence and no pnpm/Bun evidence) may run it.
+function npmMaintenanceTarget(cwd: string): { allowed: boolean; reason: string } {
+  const root = findPackageRoot(cwd);
+  if (!root) return { allowed: false, reason: "no package.json found above cwd" };
+  const hint = packageManagerHint(cwd);
+  const others = [
+    existsSync(join(root, "pnpm-lock.yaml")) ? "pnpm-lock.yaml" : "",
+    existsSync(join(root, "bun.lock")) || existsSync(join(root, "bun.lockb")) ? "bun lockfile" : "",
+  ].filter(Boolean);
+  if (others.length > 0 && hint.manager !== "pnpm" && hint.manager !== "bun") return { allowed: false, reason: `conflicting package-manager evidence in ${root} (${others.join(", ")})` };
+  return { allowed: hint.manager === "npm", reason: hint.reason };
+}
+
 function firstCommandWord(command: string): string | undefined {
   const match = command.trimStart().match(/^(?:env\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=[^\s]+\s+)*([A-Za-z0-9_./-]+)/);
   return match?.[1]?.replace(/^.*\//, "");
@@ -1506,11 +1520,56 @@ function hasBroadUnboundedHomeRg(command: string): boolean {
   return shellCommandSegments(command).some(rgHasBroadPathOperand);
 }
 
+// Repository-scoped npm maintenance (operator-authorized): an npm-native repo may
+// regenerate its own lockfile or reinstall from it. Deliberately narrow: a single
+// simple npm command, no global or scope-redirecting option, no publish/update/
+// dedupe/npx, no compound shell. This is a command exception gated on repository
+// evidence, not an authorization grant, and it never runs lifecycle scripts.
+const NPM_SCOPE_OPTIONS = /^(?:-g|--global|--prefix|--location|--workspace|-w|--include-workspace-root|--registry|--script-shell|--userconfig|--globalconfig)(?:=|$)/;
+
+function isScopedNpmMaintenance(words: string[]): boolean {
+  if (words[0] !== "npm") return false;
+  if (words.some((word) => NPM_SCOPE_OPTIONS.test(word))) return false;
+  // --ignore-scripts is mandatory: without it npm may run lifecycle scripts of
+  // the tree, and bash-fixer is an advisory guard, not the script trust boundary.
+  if (!words.includes("--ignore-scripts")) return false;
+  if (words[1] === "ci") return words.length === 3;
+  if (words[1] !== "install" && words[1] !== "i") return false;
+  if (!words.includes("--package-lock-only")) return false;
+  return words.slice(2).every((word) => word === "--package-lock-only" || word === "--ignore-scripts");
+}
+
+// The npm command and the repository it targets, for a single command or the
+// supported `cd <directory> && <command>` form only; anything else is rejected.
+function unchangedCommandTarget(command: string, cwd: string): { words: string[]; cwd: string } | undefined {
+  const segments = shellCommandSegments(command);
+  const words = (segment: ShellWord[]) => segment.map((word) => word.value);
+  if (segments.length === 1) return { words: words(segments[0]!), cwd };
+  if (segments.length === 2 && segments[0]!.length === 2 && segments[0]![0]!.value === "cd") {
+    const target = segments[0]![1]!.value;
+    if (target.includes("$")) return undefined;
+    if (target === "~" || target.startsWith("~/")) return { words: words(segments[1]!), cwd: resolve(homedir(), target.slice(2)) };
+    if (!target.startsWith("/") && !/^[A-Za-z0-9._@+/-]+$/.test(target)) return undefined;
+    return { words: words(segments[1]!), cwd: resolve(cwd, target) };
+  }
+  return undefined;
+}
+
 function packageManagerNudge(command: string, cwd: string): string | undefined {
   const blocked = hasMutatingNpmCommand(command);
   if (!blocked) return undefined;
   const hint = packageManagerHint(cwd);
   const replacement = hint.manager === "bun" ? "bun" : hint.manager === "pnpm" ? "pnpm" : "pnpm or Bun";
+  const target = unchangedCommandTarget(command, cwd);
+  if (target && isScopedNpmMaintenance(target.words)) {
+    const npmHint = npmMaintenanceTarget(target.cwd);
+    if (npmHint.allowed) return undefined;
+    return [
+      `Blocked mutating ${blocked} command.`,
+      `npm maintenance is only allowed in an unambiguous npm repository (${npmHint.reason}); this checkout is not one.`,
+      `Use ${replacement} here, or ask for a scoped exception.`,
+    ].join(" ");
+  }
   return [
     `Blocked mutating ${blocked} command. Gustav's local supply-chain policy is pnpm/Bun by default, with frozen lockfiles in CI, 7-day release cooldowns, and pnpm exotic-subdependency blocking.`,
     hint.manager === "npm"
